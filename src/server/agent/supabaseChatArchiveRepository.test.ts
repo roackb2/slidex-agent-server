@@ -141,8 +141,12 @@ test("selects file or paired Supabase Heddle repositories once", () => {
     SUPABASE_SERVICE_ROLE_KEY: "service-role-test-key"
   } as Env);
   const repositories = supabaseResolver("user-a");
-  assert.ok(repositories.sessionRepository instanceof SupabaseChatSessionRepository);
-  assert.ok(repositories.archiveRepository instanceof SupabaseChatArchiveRepository);
+  assert.ok(
+    repositories.conversations?.sessions instanceof SupabaseChatSessionRepository
+  );
+  assert.ok(
+    repositories.conversations?.archives instanceof SupabaseChatArchiveRepository
+  );
 });
 
 function repository(

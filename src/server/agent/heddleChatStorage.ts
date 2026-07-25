@@ -1,16 +1,10 @@
-import type {
-  ChatArchiveRepository,
-  ChatSessionRepository
-} from "@roackb2/heddle";
+import type { HeddlePersistenceCapabilities } from "@roackb2/heddle";
 import { createClient } from "@supabase/supabase-js";
 import type { Env } from "../env.js";
 import { SupabaseChatArchiveRepository } from "./supabaseChatArchiveRepository.js";
 import { SupabaseChatSessionRepository } from "./supabaseChatSessionRepository.js";
 
-export type HeddleChatRepositories = {
-  sessionRepository?: ChatSessionRepository;
-  archiveRepository?: ChatArchiveRepository;
-};
+export type HeddleChatRepositories = HeddlePersistenceCapabilities;
 
 export type HeddleChatRepositoryResolver = (
   userId: string
@@ -20,6 +14,10 @@ export type HeddleChatRepositoryResolver = (
  * Selects Heddle's complete persistence boundary once at service startup.
  * Supabase mode shares one server-only client and binds both repositories to
  * the same verified user. File mode lets Heddle construct both file adapters.
+ *
+ * The paired `conversations` capability is the supported shape; the top-level
+ * `sessionRepository` / `archiveRepository` options it replaces are deprecated
+ * 5.1-era compatibility inputs.
  */
 export function createHeddleChatRepositoryResolver(
   env: Env
@@ -40,7 +38,9 @@ export function createHeddleChatRepositoryResolver(
     }
   });
   return (userId) => ({
-    sessionRepository: new SupabaseChatSessionRepository(client, userId),
-    archiveRepository: new SupabaseChatArchiveRepository(client, userId)
+    conversations: {
+      sessions: new SupabaseChatSessionRepository(client, userId),
+      archives: new SupabaseChatArchiveRepository(client, userId)
+    }
   });
 }
