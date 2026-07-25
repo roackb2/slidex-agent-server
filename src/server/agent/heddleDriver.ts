@@ -85,7 +85,7 @@ export async function createSlideXConversationEngine(
         ? { apiKey: args.modelCredential.apiKey, preferApiKey: true }
         : { credential: args.modelCredential }),
     model: args.model,
-    ...repositories,
+    persistence: repositories,
     memoryMaintenanceMode: "none",
     toolProfile: {
       preset: "default",

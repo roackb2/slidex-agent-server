@@ -1,9 +1,11 @@
 import {
   ChatSessionAlreadyExistsError,
+  ChatSessionCatalogPagination,
+  ChatSessionPersistenceCodec,
   ChatSessionRevisionConflictError,
   ChatSessionStorageCorruptionError,
-  InvalidChatSessionCursorError,
   type ChatSession,
+  type ChatSessionCatalogCursor,
   type ChatSessionCatalogEntry,
   type ChatSessionCatalogPage,
   type ChatSessionRepository,
@@ -18,25 +20,23 @@ import { z } from "zod";
 const AGENT_SESSION_RECORDS_TABLE = "agent_session_records";
 const RECORD_FORMAT = 1;
 
-const CatalogEntrySchema = z.object({
+/**
+ * Read-back validation for the projected catalog column.
+ *
+ * Writes use `ChatSessionPersistenceCodec.projectCatalogEntry`, so this schema
+ * only guards the identity fields this adapter cross-checks against the row.
+ * It is the one piece of the session contract Heddle does not yet own: the
+ * codec projects a record into a catalog entry but has no matching parse for a
+ * catalog entry read back out of storage. Drop this once a released Heddle
+ * exposes that parse.
+ */
+const StoredCatalogEntrySchema = z.object({
   id: z.string(),
   revision: z.number().int().positive(),
   name: z.string(),
   pinned: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string()
-}).passthrough();
-
-const ChatSessionSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  pinned: z.boolean(),
-  history: z.array(z.unknown()),
-  messages: z.array(z.unknown()),
-  turns: z.array(z.unknown()),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  queuedPrompts: z.array(z.unknown())
 }).passthrough();
 
 const CatalogRowSchema = z.object({
@@ -54,8 +54,6 @@ const SessionRowSchema = z.object({
 const RevisionRowSchema = z.object({
   revision: z.number().int().positive()
 });
-
-type SessionCursor = Pick<ChatSessionCatalogEntry, "id" | "pinned" | "updatedAt">;
 
 type SupabaseFailure = {
   code?: string;
@@ -80,8 +78,10 @@ export class SupabaseChatSessionRepository implements ChatSessionRepository {
   }
 
   async list(input: ListChatSessionsInput): Promise<ChatSessionCatalogPage> {
-    validatePageLimit(input.limit);
-    const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
+    ChatSessionCatalogPagination.validatePageLimit(input.limit);
+    const cursor = input.cursor
+      ? ChatSessionCatalogPagination.decodeCursor(input.cursor)
+      : undefined;
     let query = this.client
       .from(AGENT_SESSION_RECORDS_TABLE)
       .select("session_id,revision,catalog")
@@ -112,7 +112,7 @@ export class SupabaseChatSessionRepository implements ChatSessionRepository {
     return {
       items,
       nextCursor: entries.length > input.limit && last
-        ? encodeCursor(last)
+        ? ChatSessionCatalogPagination.encodeCursor(last)
         : undefined
     };
   }
@@ -241,23 +241,9 @@ function toMutableRow(session: ChatSession, revision: number) {
     archived_at: session.archivedAt ?? null,
     session_created_at: session.createdAt,
     session_updated_at: session.updatedAt,
-    catalog: projectCatalogEntry(session, revision),
+    catalog: ChatSessionPersistenceCodec.projectCatalogEntry(session, revision),
     record: session
   };
-}
-
-function projectCatalogEntry(
-  session: ChatSession,
-  revision: number
-): ChatSessionCatalogEntry {
-  const {
-    history: _history,
-    messages: _messages,
-    turns: _turns,
-    queuedPrompts: _queuedPrompts,
-    ...catalog
-  } = session;
-  return { ...catalog, revision };
 }
 
 function parseCatalogRow(value: unknown): ChatSessionCatalogEntry {
@@ -265,7 +251,7 @@ function parseCatalogRow(value: unknown): ChatSessionCatalogEntry {
   if (!row.success) {
     throw corruptionError("catalog row", row.error.message);
   }
-  const catalog = CatalogEntrySchema.safeParse(row.data.catalog);
+  const catalog = StoredCatalogEntrySchema.safeParse(row.data.catalog);
   if (!catalog.success) {
     throw corruptionError(row.data.session_id, catalog.error.message);
   }
@@ -286,20 +272,24 @@ function parseSessionRow(value: unknown): StoredChatSession {
   if (!row.success) {
     throw corruptionError("session row", row.error.message);
   }
-  const session = ChatSessionSchema.safeParse(row.data.record);
-  if (!session.success) {
-    throw corruptionError(row.data.session_id, session.error.message);
+
+  let session: ChatSession;
+  try {
+    session = ChatSessionPersistenceCodec.parseRecord(row.data.record);
+  } catch (error) {
+    throw corruptionError(
+      row.data.session_id,
+      error instanceof Error ? error.message : String(error)
+    );
   }
-  if (session.data.id !== row.data.session_id) {
+
+  if (session.id !== row.data.session_id) {
     throw corruptionError(
       row.data.session_id,
       "record identity does not match its database row"
     );
   }
-  return {
-    session: session.data as ChatSession,
-    revision: row.data.revision
-  };
+  return { session, revision: row.data.revision };
 }
 
 function parseRevision(value: unknown): number {
@@ -330,49 +320,15 @@ function throwIfSupabaseFailed(
   });
 }
 
-function validatePageLimit(limit: number): void {
-  if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
-    throw new RangeError(
-      "Chat session page limit must be an integer between 1 and 200."
-    );
-  }
-}
-
-function encodeCursor(entry: SessionCursor): string {
-  return Buffer.from(JSON.stringify({
-    id: entry.id,
-    pinned: entry.pinned,
-    updatedAt: entry.updatedAt
-  }), "utf8").toString("base64url");
-}
-
-function decodeCursor(cursor: string): SessionCursor {
-  try {
-    const value = JSON.parse(
-      Buffer.from(cursor, "base64url").toString("utf8")
-    ) as unknown;
-    if (
-      !value
-      || typeof value !== "object"
-      || !("id" in value)
-      || !("pinned" in value)
-      || !("updatedAt" in value)
-      || typeof value.id !== "string"
-      || typeof value.pinned !== "boolean"
-      || typeof value.updatedAt !== "string"
-    ) {
-      throw new InvalidChatSessionCursorError();
-    }
-    return value as SessionCursor;
-  } catch (error) {
-    if (error instanceof InvalidChatSessionCursorError) {
-      throw error;
-    }
-    throw new InvalidChatSessionCursorError();
-  }
-}
-
-function buildCursorFilter(cursor: SessionCursor): string {
+/**
+ * PostgREST predicate matching Heddle's canonical catalog order.
+ *
+ * `ChatSessionCatalogPagination` owns the ordering contract and the cursor wire
+ * format; this function is the SQL-side expression of that same order and is
+ * necessarily adapter-specific. The conformance suite's pagination scenario is
+ * what proves the two agree.
+ */
+function buildCursorFilter(cursor: ChatSessionCatalogCursor): string {
   const pinned = `pinned.eq.${cursor.pinned}`;
   const updatedAt = postgrestLiteral(cursor.updatedAt);
   const id = postgrestLiteral(cursor.id);
